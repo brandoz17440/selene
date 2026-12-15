@@ -1,6 +1,6 @@
 // Offline support for the app shell. Data requests to api.github.com are never cached.
-const CACHE = 'selene-v1';
-const SHELL = ['./', 'index.html', 'app.js', 'engine.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
+const CACHE = 'selene-v2';
+const SHELL = ['./', 'index.html', 'app.js', 'engine.js', 'nutrition.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png',
   'fonts/atkinson-400.woff2', 'fonts/atkinson-700.woff2', 'fonts/newsreader.woff2'];
 
 self.addEventListener('install', e => {

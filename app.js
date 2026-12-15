@@ -8,6 +8,7 @@
 */
 (() => {
   const E = window.CycleEngine;
+  const N = window.Nutrition;
   const LS = { doc: 'selene.doc', cfg: 'selene.cfg', dirty: 'selene.dirty', last: 'selene.last', ui: 'selene.ui' };
   const DAY = 86400000;
 
@@ -55,11 +56,12 @@
   let cfg = Object.assign({ owner: '', repo: '', path: 'cycle.json', token: '' }, load(LS.cfg, {}));
   let dirty = load(LS.dirty, false);
   let lastSync = load(LS.last, 0);
-  const ui = Object.assign({ tab: 'today', theme: 'auto', calMonth: null, calSel: null, chartIdx: null }, load(LS.ui, {}));
+  const ui = Object.assign({ tab: 'today', theme: 'auto', calMonth: null, calSel: null, chartIdx: null, open: {} }, load(LS.ui, {}));
+  if (!ui.open || typeof ui.open !== 'object') ui.open = {};
   const tempErr = {};          // date -> message for a temperature that failed to parse
   let editSeq = 0;
 
-  const DEFAULT_SETTINGS = { id: 'settings', t: 'settings', name: '', mode: 'avoid', history: [], minus20: false, postPill: false, postPillFrom: null };
+  const DEFAULT_SETTINGS = { id: 'settings', t: 'settings', name: '', mode: 'avoid', history: [], minus20: false, postPill: false, postPillFrom: null, diet: null, eggs: true, dairy: true, supplements: [] };
   const S = () => Object.assign({}, DEFAULT_SETTINGS, get('settings') || {});
 
   function get(id) { const r = doc.recs[id]; return r && !r.del ? r : null; }
@@ -274,8 +276,8 @@
     const T = c.temp;
     const n = Object.values(daysMap()).filter(r => E.dayNum(r.date) >= E.dayNum(c.start) && E.dayNum(r.date) <= E.dayNum(c.asOf) && typeof r.temp === 'number').length;
     if (!T || T.status === 'none') {
-      if (!n) return { done: false, text: 'No temperatures this cycle yet.' };
-      return { done: false, text: `${plural(n, 'reading')} so far. A rise needs six readings and then one higher than all six.` };
+      if (!n) return { done: false, wait: false, text: 'No temperatures this cycle yet.' };
+      return { done: false, wait: false, text: `${plural(n, 'reading')} so far. A rise needs six readings and then one higher than all six.` };
     }
     const cl = c2(T.cl), up = c2(T.cl + 0.2);
     if (T.status === 'complete') {
@@ -288,15 +290,80 @@
     else if (T.rule === 'exc2') need = `One reading fell back to the line. The next must reach ${up} °C (exception 2).`;
     else if (T.have === 1) need = `Next reading needs to be above ${cl} °C.`;
     else need = `A third reading of ${up} °C or more closes it. Above ${cl} °C but under ${up} °C needs one more after that.`;
-    return { done: false, text: `First higher reading on day ${c.cd(T.fhr)}, coverline ${cl} °C. ${need}` };
+    return { done: false, wait: true, text: `First higher reading on day ${c.cd(T.fhr)}, coverline ${cl} °C. ${need}` };
   }
   function mucusLine(c) {
     const M = c.mucus;
     if (!M || M.status === 'none') return { done: false, text: 'No moist feeling or mucus logged yet this cycle.' };
     const code = E.MUCUS[MUCUS_ORDER[M.best]].code;
     if (M.status === 'complete') return { done: true, text: `Peak day ${c.cd(M.peak)} (${code}), confirmed on day ${c.cd(M.completeDate)}.` };
-    if (M.status === 'missing') return { done: false, text: `Peak so far day ${c.cd(M.peak)} (${code}), but ${fmt(M.missing)} has no mucus entry. Add it to finish the count.` };
-    return { done: false, text: `Peak so far day ${c.cd(M.peak)} (${code}). Needs ${M.plus} lower days after it: ${M.have} of ${M.plus} done. A return to ${code} or better restarts the count.` };
+    if (M.status === 'missing') return { done: false, wait: true, text: `Peak so far day ${c.cd(M.peak)} (${code}), but ${fmt(M.missing)} has no mucus entry. Add it to finish the count.` };
+    return { done: false, wait: true, text: `Peak so far day ${c.cd(M.peak)} (${code}). Needs ${M.plus} lower days after it: ${M.have} of ${M.plus} done. A return to ${code} or better restarts the count.` };
+  }
+
+
+  // ---------------------------------------------------------------- shared
+  const colv = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  let svgSeq = 0;
+  let introPlayed = false;
+  const PHASE_NAME = { period: 'Period', follicular: 'Follicular and ovulation', luteal: 'Luteal phase' };
+  const GLOW = { blood: '--blood', fertile: '--fertile', infertile: '--infertile', pending: '--pending', violet: '--violet' };
+  const srcLinks = list => (list || []).map(x => `<a href="${esc(x.u)}" target="_blank" rel="noopener">${esc(x.t)}</a>`).join('; ');
+  const supps = () => (S().supplements || []).filter(x => x && x.id && x.name);
+  const prof = () => N.profile(S());
+
+  // Nutrition phase for a day: period, follicular (to ovulation), luteal (after a confirmed rise).
+  function nutriPhase(A, k) {
+    const c = cycleOf(A, k);
+    if (!c) return null;
+    const cd = c.cd(k);
+    const r = dayRec(k) || {};
+    if (cd <= c.periodLen || (cd <= 7 && E.FLOW[r.flow] >= E.FLOW.light)) return 'period';
+    if (c.shift && E.dayNum(k) >= E.dayNum(c.shift.fhr)) return 'luteal';
+    return 'follicular';
+  }
+
+  // ---------------------------------------------------------------- orbit hero
+  function orbitSVG(A, c, intro) {
+    const t = todayKey();
+    const cd = c.cd(t);
+    const mean = A.stats.mean ? Math.round(A.stats.mean) : 28;
+    const L = Math.max(cd, c.length || mean, 21);
+    const cx = 160, cy = 160, R = 124;
+    const pt = (deg, r) => { const a = (deg - 90) * Math.PI / 180; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; };
+    const arc = (d0, d1) => {
+      const [x0, y0] = pt(d0, R), [x1, y1] = pt(d1, R);
+      return `M${x0.toFixed(2)} ${y0.toFixed(2)}A${R} ${R} 0 ${d1 - d0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+    };
+    const step = 360 / L, gap = Math.min(2.4, step * 0.3);
+    const id = `o${++svgSeq}`;
+    const days = daysMap();
+    let arcs = '', drops = '';
+    for (let d = 1; d <= L; d++) {
+      const k = E.addDays(c.start, d - 1);
+      const future = E.dayNum(k) > E.dayNum(t);
+      let st = c.next && E.dayNum(k) >= E.dayNum(c.next) ? null : c.statusOf(k);
+      if (future && st !== 'infertile-post') st = null;
+      const cls = st === 'fertile' ? 'f' : st === 'fertile-until-evening' ? 'p' : st ? 'i' : '';
+      if (cls) arcs += `<path class="arc ${cls}${future ? ' fut' : ''}" d="${arc((d - 1) * step + gap / 2, d * step - gap / 2)}"/>`;
+      const r = days[k];
+      if (r && E.FLOW[r.flow] >= E.FLOW.light) { const [bx, by] = pt((d - 0.5) * step, R - 19); drops += `<circle class="bleed" cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="3.4"/>`; }
+    }
+    const ang = ((cd - 0.5) * step).toFixed(2);
+    const of = c.next ? `of ${c.length}` : `of about ${L}`;
+    return `<svg class="orbit${intro ? ' intro' : ''}" viewBox="0 0 320 320" role="img" aria-label="Cycle day ${cd} ${of}">
+      <defs>
+        <filter id="${id}b" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="4.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        <radialGradient id="${id}h"><stop offset="0" style="stop-color:var(--orb);stop-opacity:.55"/><stop offset="1" style="stop-color:var(--violet);stop-opacity:0"/></radialGradient>
+        <radialGradient id="${id}o" cx=".38" cy=".35" r=".7"><stop offset="0" style="stop-color:var(--orb)"/><stop offset=".7" style="stop-color:var(--orb);stop-opacity:.92"/><stop offset="1" style="stop-color:var(--violet);stop-opacity:.85"/></radialGradient>
+      </defs>
+      <circle class="track" cx="${cx}" cy="${cy}" r="${R}"/>
+      <g class="arcs" filter="url(#${id}b)">${arcs}</g>
+      ${drops}
+      <g class="orb-g" style="--a:${ang}deg"><circle cx="${cx}" cy="${cy - R}" r="26" fill="url(#${id}h)"/><circle cx="${cx}" cy="${cy - R}" r="10" fill="url(#${id}o)"/></g>
+      <text class="cdn" x="${cx}" y="${cy + 18}" text-anchor="middle">${cd}</text>
+      <text class="cdl" x="${cx}" y="${cy + 48}" text-anchor="middle">day ${of}</text>
+    </svg>`;
   }
 
   // ---------------------------------------------------------------- chart
@@ -306,7 +373,8 @@
     const days = daysMap();
     const lastCd = c.next ? c.length : Math.max(E.between(c.start, t) + 1 + (mini ? 2 : 4), 28);
     const colW = mini ? 11 : 26, step = mini ? 7 : 13, gut = mini ? 4 : 44;
-    const head = mini ? 4 : 40;
+    const head = mini ? 6 : 40;
+    const id = `c${++svgSeq}`;
     const pts = [];
     for (let cd = 1; cd <= lastCd; cd++) {
       const k = E.addDays(c.start, cd - 1), r = days[k];
@@ -318,23 +386,21 @@
     if (hi - lo < 0.7) { const mid = (hi + lo) / 2; lo = Math.floor((mid - 0.35) * 20) / 20; hi = lo + 0.7; }
     const rows = Math.round((hi - lo) * 20);
     const gh = rows * step;
-    const below = mini ? 10 : 78;
+    const below = mini ? 12 : 80;
     const W = gut + lastCd * colW + 8, H = head + gh + below;
     const x = cd => gut + (cd - 0.5) * colW;
     const y = v => head + (hi - v) / (hi - lo) * gh;
-    let s = `<svg viewBox="0 0 ${W} ${H}" width="${mini ? '100%' : W}" ${mini ? '' : `height="${H}"`} role="img" aria-label="${esc(`Temperature chart for the cycle starting ${fmtLong(c.start)}`)}">`;
-    const css = getComputedStyle(document.documentElement);
-    const col = n => css.getPropertyValue(n).trim();
-    // today column
+    const ink = colv('--ink'), line = colv('--line'), line2 = colv('--line-2'), violet = colv('--violet');
+    let s = `<svg viewBox="0 0 ${W} ${H}" width="${mini ? '100%' : W}" ${mini ? '' : `height="${H}"`} role="img" aria-label="${esc(`Temperature chart for the cycle starting ${fmtLong(c.start)}`)}">
+      <defs><filter id="${id}g" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="${mini ? 1.6 : 2.6}" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+      <linearGradient id="${id}l" x1="0" x2="1"><stop offset="0" stop-color="${violet}"/><stop offset="1" stop-color="${colv('--fertile')}"/></linearGradient></defs>`;
     const tcd = E.between(c.start, t) + 1;
-    if (tcd >= 1 && tcd <= lastCd) s += `<rect x="${gut + (tcd - 1) * colW}" y="0" width="${colW}" height="${H}" fill="${col('--sunk')}"/>`;
-    // grid
+    if (tcd >= 1 && tcd <= lastCd) s += `<rect x="${gut + (tcd - 1) * colW}" y="0" width="${colW}" height="${H}" rx="${mini ? 3 : 8}" fill="${violet}" opacity=".12"/>`;
     for (let i = 0; i <= rows; i++) {
       const v = hi - i * 0.05, yy = head + i * step, major = Math.abs(Math.round(v * 10) - v * 10) < 1e-6;
-      s += `<line x1="${gut}" x2="${W - 8}" y1="${yy}" y2="${yy}" stroke="${col(major ? '--grid-strong' : '--grid')}" stroke-width="${major ? 1 : .6}"/>`;
+      s += `<line x1="${gut}" x2="${W - 8}" y1="${yy}" y2="${yy}" stroke="${major ? line2 : line}" stroke-width="${major ? 0.8 : 0.5}"/>`;
       if (!mini && major) s += `<text x="${gut - 6}" y="${yy + 4}" text-anchor="end" font-size="11">${v.toFixed(1)}</text>`;
     }
-    for (let cd = 0; cd <= lastCd; cd++) s += `<line x1="${gut + cd * colW}" x2="${gut + cd * colW}" y1="${head}" y2="${head + gh}" stroke="${col('--grid')}" stroke-width=".6"/>`;
     if (!mini) {
       for (let cd = 1; cd <= lastCd; cd++) {
         const k = E.addDays(c.start, cd - 1);
@@ -342,33 +408,28 @@
         s += `<text x="${x(cd)}" y="30" text-anchor="middle" font-size="10">${parseKey(k).getDate()}</text>`;
       }
     }
-    // six lows
     const T = c.temp;
-    if (T && T.lows && !mini) for (const k of T.lows) s += `<rect x="${gut + (c.cd(k) - 1) * colW + 2}" y="${head + gh - 4}" width="${colW - 4}" height="3" rx="1.5" fill="${col('--infertile')}" opacity=".55"/>`;
-    // coverline
+    if (T && T.lows && !mini) for (const k of T.lows) s += `<rect x="${gut + (c.cd(k) - 1) * colW + 3}" y="${head + gh - 4}" width="${colW - 6}" height="3" rx="1.5" fill="${colv('--infertile')}" opacity=".7"/>`;
     if (T && T.cl != null) {
       const from = T.lows && T.lows.length ? c.cd(T.lows[0]) - 1 : 0;
-      s += `<line x1="${gut + from * colW}" x2="${W - 8}" y1="${y(T.cl)}" y2="${y(T.cl)}" stroke="${col('--ink')}" stroke-width="${mini ? 1 : 1.4}" stroke-dasharray="${mini ? '3 2' : '6 4'}"/>`;
-      if (!mini) s += `<text x="${W - 10}" y="${y(T.cl) - 5}" text-anchor="end" font-size="11" style="fill:var(--ink)">${c2(T.cl)}</text>`;
+      s += `<line x1="${gut + from * colW}" x2="${W - 8}" y1="${y(T.cl)}" y2="${y(T.cl)}" stroke="${colv('--dot')}" stroke-opacity=".8" stroke-width="${mini ? 1 : 1.3}" stroke-dasharray="${mini ? '3 3' : '5 5'}"/>`;
+      if (!mini) s += `<text x="${W - 10}" y="${y(T.cl) - 6}" text-anchor="end" font-size="11" style="fill:var(--ink)">${c2(T.cl)}</text>`;
     }
-    // line through counted readings
     const counted = pts.filter(p => !p.ex);
-    if (counted.length > 1) s += `<polyline fill="none" stroke="${col('--ink')}" stroke-width="${mini ? 1.2 : 1.6}" stroke-linejoin="round" points="${counted.map(p => `${x(p.cd)},${y(p.v)}`).join(' ')}"/>`;
+    if (counted.length > 1) s += `<polyline fill="none" stroke="url(#${id}l)" stroke-width="${mini ? 1.6 : 2}" stroke-linejoin="round" stroke-linecap="round" filter="url(#${id}g)" points="${counted.map(p => `${x(p.cd)},${y(p.v)}`).join(' ')}"/>`;
     for (const p of pts) {
       if (p.ex) {
-        s += `<circle cx="${x(p.cd)}" cy="${y(p.v)}" r="${mini ? 2 : 4}" fill="${col('--paper')}" stroke="${col('--muted')}" stroke-width="1.4"/>`;
+        s += `<circle cx="${x(p.cd)}" cy="${y(p.v)}" r="${mini ? 2 : 4}" fill="none" stroke="${colv('--muted')}" stroke-width="1.3"/>`;
         if (!mini) s += `<text x="${x(p.cd) - 9}" y="${y(p.v) + 4}" font-size="12" text-anchor="middle">(</text><text x="${x(p.cd) + 9}" y="${y(p.v) + 4}" font-size="12" text-anchor="middle">)</text>`;
-      } else s += `<circle cx="${x(p.cd)}" cy="${y(p.v)}" r="${mini ? 2.2 : 4}" fill="${col('--ink')}"><title>${fmt(p.k)}: ${c2(p.raw)} °C</title></circle>`;
+      } else s += `<circle cx="${x(p.cd)}" cy="${y(p.v)}" r="${mini ? 2.2 : 4.2}" fill="${colv('--dot')}" filter="url(#${id}g)"><title>${fmt(p.k)}: ${c2(p.raw)} °C</title></circle>`;
     }
-    // numbered higher readings
     if (T && !mini) {
       const highs = T.status === 'complete' ? T.highs : [T.fhr].filter(Boolean);
       highs.forEach((k, i) => {
         const p = pts.find(q => q.k === k);
-        if (p) s += `<text x="${x(p.cd)}" y="${y(p.v) - 9}" text-anchor="middle" font-size="12" font-weight="700" style="fill:var(--ink)">${i + 1}</text>`;
+        if (p) s += `<text x="${x(p.cd)}" y="${y(p.v) - 10}" text-anchor="middle" font-size="12" font-weight="700" style="fill:var(--ink)">${i + 1}</text>`;
       });
     }
-    // rows below the graph
     const yb = head + gh;
     if (!mini) {
       s += `<text x="${gut - 6}" y="${yb + 17}" text-anchor="end" font-size="10">Bleed</text>`;
@@ -376,71 +437,96 @@
       s += `<text x="${gut - 6}" y="${yb + 56}" text-anchor="end" font-size="10">Peak</text>`;
     }
     const M = c.mucus;
+    const fill = { fertile: colv('--fertile'), 'fertile-until-evening': colv('--pending'), 'infertile-pre': colv('--infertile'), 'infertile-post': colv('--infertile') };
     for (let cd = 1; cd <= lastCd; cd++) {
       const k = E.addDays(c.start, cd - 1), r = days[k] || {};
-      const st = E.dayNum(k) <= E.dayNum(t) || (c.statusOf(k) === 'infertile-post') ? c.statusOf(k) : null;
+      const st = E.dayNum(k) <= E.dayNum(t) || c.statusOf(k) === 'infertile-post' ? c.statusOf(k) : null;
       if (!mini) {
         const f = E.FLOW[r.flow] || 0;
-        if (f) s += `<circle cx="${x(cd)}" cy="${yb + 13}" r="${[0, 2, 3.5, 5, 6.5][f]}" fill="${col('--blood')}"/>`;
-        if (r.mucus && E.MUCUS[r.mucus]) s += `<text x="${x(cd)}" y="${yb + 39}" text-anchor="middle" font-size="12" font-weight="600" style="fill:var(--ink);font-family:var(--serif)">${E.MUCUS[r.mucus].code}</text>`;
+        if (f) s += `<circle cx="${x(cd)}" cy="${yb + 13}" r="${[0, 2, 3.5, 5, 6.5][f]}" fill="${colv('--blood')}" filter="url(#${id}g)"/>`;
+        if (r.mucus && E.MUCUS[r.mucus]) s += `<text x="${x(cd)}" y="${yb + 39}" text-anchor="middle" font-size="13" style="fill:var(--ink);font-family:var(--serif)">${E.MUCUS[r.mucus].code}</text>`;
         if (M && M.peak && (M.status === 'complete' || M.status === 'pending' || M.status === 'missing')) {
           const d = E.between(M.peak, k);
           if (d >= 0 && d <= (M.plus || 3)) s += `<text x="${x(cd)}" y="${yb + 57}" text-anchor="middle" font-size="11" font-weight="700" style="fill:var(--ink)">${d === 0 ? 'P' : d}</text>`;
         }
       }
       if (st) {
-        const by = yb + (mini ? 3 : 64), bh = mini ? 6 : 10;
-        const fill = st === 'fertile' ? col('--fertile') : st === 'fertile-until-evening' ? col('--pending') : col('--infertile');
-        s += `<rect x="${gut + (cd - 1) * colW + 1}" y="${by}" width="${colW - 2}" height="${bh}" rx="2" fill="${fill}" opacity="${E.dayNum(k) > E.dayNum(t) ? .45 : .9}"/>`;
+        const by = yb + (mini ? 4 : 66), bh = mini ? 5 : 8;
+        s += `<rect x="${gut + (cd - 1) * colW + 1.5}" y="${by}" width="${colW - 3}" height="${bh}" rx="${bh / 2}" fill="${fill[st]}" opacity="${E.dayNum(k) > E.dayNum(t) ? .35 : .95}" filter="url(#${id}g)"/>`;
       }
     }
     return s + '</svg>';
   }
 
+  // ---------------------------------------------------------------- food plate
+  function ringSVG(v, target) {
+    const r = 21, C = 2 * Math.PI * r, f = Math.min(1, v / target);
+    return `<svg viewBox="0 0 52 52" aria-hidden="true"><circle class="ring-bg" cx="26" cy="26" r="${r}"/>${v > 0 ? `<circle class="ring${f < 1 ? ' low' : ''}" cx="26" cy="26" r="${r}" stroke-dasharray="${(C * f).toFixed(1)} ${C.toFixed(1)}"/>` : ''}<text x="26" y="31" text-anchor="middle">${v}</text></svg>`;
+  }
+  function plateHTML(k) {
+    const r = dayRec(k) || {};
+    const food = r.food || {};
+    const p = prof();
+    let h = `<div class="plate">`;
+    for (const g of N.groups(p)) {
+      const v = Number(food[g.id] || 0);
+      h += `<div class="serve">${ringSVG(v, g.target)}<div><b>${esc(g.label)}</b><span>${v} of ${g.target} serves. 1 serve: ${esc(g.eg)}</span></div>
+        <div class="step"><button type="button" data-act="serve" data-g="${g.id}" data-v="-0.5" aria-label="Half a serve less ${esc(g.label)}">−</button><button type="button" data-act="serve" data-g="${g.id}" data-v="0.5" aria-label="Half a serve more ${esc(g.label)}">+</button></div></div>`;
+    }
+    h += `</div><p class="cite" style="margin-top:8px">Serves for women 19 to 50: <a href="${N.SRC.aghe.u}" target="_blank" rel="noopener">Australian Guide to Healthy Eating</a>.</p>`;
+    const ticks = r.ticks || [];
+    h += `<div class="seg" style="margin-top:12px">${N.checks(p).map(c => `<button type="button" class="chip" data-act="tick" data-v="${c.id}" aria-pressed="${ticks.includes(c.id)}">${esc(c.label)}</button>`).join('')}</div>`;
+    const list = supps();
+    const took = r.supps || [];
+    h += `<p class="lab" style="margin-top:16px">Supplements taken</p>`;
+    if (list.length) h += `<div class="seg">${list.map(x => `<button type="button" class="chip" data-act="took" data-v="${esc(x.id)}" aria-pressed="${took.includes(x.id)}">${esc(x.name)}${x.dose ? ` <span class="muted small">${esc(x.dose)}</span>` : ''}</button>`).join('')}</div>`;
+    else h += `<p class="muted small">Add her supplements in Settings, or from the evidence list in Nourish.</p>`;
+    return h;
+  }
+
   // ---------------------------------------------------------------- day editor
   function editor(k, opts) {
     const r = dayRec(k) || {};
-    const isToday = k === todayKey();
     const dist = r.disturb || [];
     const sym = r.symptoms || [];
-    let h = `<div class="editor" data-date="${k}">`;
+    const isToday = k === todayKey();
+    let h = `<div class="glass sheet" data-date="${k}">`;
     h += `<h2>${opts && opts.title ? esc(opts.title) : esc(fmtLong(k))}</h2>`;
-    // temperature
-    h += `<div class="field"><label for="temp-${k}">Waking temperature</label><div class="row">
-      <input class="temp-in" id="temp-${k}" data-f="temp" inputmode="decimal" autocomplete="off" placeholder="36.45" value="${r.temp != null ? c2(r.temp) : ''}" aria-describedby="temp-help-${k}"><span class="muted" style="font-size:20px;padding-bottom:12px">°C</span>
+    h += `<div class="field"><label class="lab" for="temp-${k}">Waking temperature</label><div class="row">
+      <input class="temp-in" id="temp-${k}" data-f="temp" inputmode="decimal" autocomplete="off" placeholder="36.45" value="${r.temp != null ? c2(r.temp) : ''}" aria-describedby="temp-help-${k}"><span class="muted" style="font-size:20px;padding-bottom:14px">°C</span>
       <label class="sr" for="time-${k}">Time taken</label><input class="time-in" type="time" id="time-${k}" data-f="time" value="${esc(r.time || '')}">
       </div>`;
     if (tempErr[k]) h += `<p class="err" role="alert">${esc(tempErr[k])}</p>`;
-    h += `<p class="muted small" id="temp-help-${k}">On waking, before getting up. Same place (mouth, vagina or rectum) all cycle.</p>`;
-    h += `<div class="lab" style="font-weight:700;font-size:15px;margin:10px 0 6px">Anything that could throw it off?</div><div class="seg">`;
+    h += `<p class="muted small" id="temp-help-${k}" style="margin-top:8px">On waking, before getting up. Same place (mouth, vagina or rectum) all cycle.</p>`;
+    h += `<span class="lab" style="margin-top:12px">Anything that could throw it off?</span><div class="seg">`;
     for (const [id, label] of DISTURB) h += `<button type="button" class="chip" data-act="dist" data-v="${id}" aria-pressed="${dist.includes(id)}">${label}</button>`;
     h += `</div>`;
     if (dist.length) h += `<label class="check"><input type="checkbox" data-f="exclude" ${r.exclude ? 'checked' : ''}><span>Leave this reading out of the evaluation<br><span class="muted small">Sensiplan brackets a reading when it sits higher than its neighbours and a disturbance explains it. A reading on or below the coverline still counts as a fall.</span></span></label>`;
     h += `</div>`;
-    // bleeding
-    h += `<div class="field"><span class="lab">Bleeding</span><div class="seg" role="group" aria-label="Bleeding">`;
+    h += `<div class="field"><span class="lab">Bleeding</span><div class="seg flow" role="group" aria-label="Bleeding">`;
     for (const [id, label] of FLOWS) h += `<button type="button" data-act="flow" data-v="${id}" aria-pressed="${(r.flow || 'none') === id}">${label}</button>`;
     h += `</div><label class="check"><input type="checkbox" data-f="start" ${r.start ? 'checked' : ''}><span>First day of a new period</span></label></div>`;
-    // mucus
     h += `<div class="field"><span class="lab">Mucus and sensation</span><p class="muted small">Log the most fertile sign you noticed today.</p><div class="mucus" role="group" aria-label="Mucus">`;
     for (const id of MUCUS_ORDER) {
       const m = E.MUCUS[id];
       h += `<button type="button" data-act="mucus" data-v="${id}" aria-pressed="${r.mucus === id}"><b>${m.code}</b><span><strong>${m.label}</strong>${m.desc}</span></button>`;
     }
     h += `</div></div>`;
-    // symptoms
+    const bodyCount = sym.length + SCALES.filter(([s]) => r[s]).length;
+    h += `<details data-sec="body" ${ui.open.body ? 'open' : ''}><summary>Body and mood${bodyCount ? `<small>${plural(bodyCount, 'entry', 'entries')}</small>` : ''}</summary>`;
     h += `<div class="field"><span class="lab">Symptoms</span><div class="seg">`;
     for (const [id, label] of SYMPTOMS) h += `<button type="button" class="chip" data-act="sym" data-v="${id}" aria-pressed="${sym.includes(id)}">${label}</button>`;
-    h += `</div></div>`;
-    // scales
-    h += `<div class="field"><span class="lab">How you feel</span><p class="muted small">1 is low, 5 is high.</p>`;
+    h += `</div></div><div class="field"><span class="lab">How you feel</span><p class="muted small">1 is low, 5 is high.</p>`;
     for (const [id, label] of SCALES) {
       h += `<div class="scale" role="group" aria-label="${label}"><span>${label}</span>`;
       for (let i = 1; i <= 5; i++) h += `<button type="button" data-act="scale" data-s="${id}" data-v="${i}" aria-pressed="${r[id] === i}" aria-label="${label} ${i}">${i}</button>`;
       h += `</div>`;
     }
-    h += `</div>`;
-    h += `<div class="field"><label for="note-${k}">Note</label><textarea id="note-${k}" data-f="note">${esc(r.note || '')}</textarea></div>`;
+    h += `</div><div class="field"><label class="lab" for="note-${k}">Note</label><textarea id="note-${k}" data-f="note">${esc(r.note || '')}</textarea></div></details>`;
+    const food = r.food || {};
+    const serves = Object.values(food).reduce((a, b) => a + Number(b || 0), 0);
+    const took = (r.supps || []).length;
+    h += `<details data-sec="food" ${ui.open.food ? 'open' : ''}><summary>Food and supplements${serves || took ? `<small>${serves ? plural(serves, 'serve') : ''}${serves && took ? ', ' : ''}${took ? `${took} taken` : ''}</small>` : ''}</summary>${plateHTML(k)}<div style="height:14px"></div></details>`;
     if (dayRec(k) && !isToday) h += `<div class="btns"><button type="button" class="btn danger" data-act="clear-day">Clear this day</button></div>`;
     return h + `</div>`;
   }
@@ -449,31 +535,40 @@
   function viewToday(A) {
     const t = todayKey();
     const s = S();
-    let h = '';
     const c = A.current;
     if (!c) {
-      h += `<section class="hero"><h2>Start with your period</h2>
-        <p>Log the first day of your current or most recent period. Each cycle runs from one first day to the next.</p>
-        <label class="f" for="firstStart" style="display:block;font-weight:700;margin:12px 0 6px">First day of period</label>
-        <div class="row"><input type="date" id="firstStart" class="time-in" max="${t}" value="${t}"><button type="button" class="btn" data-act="first-start">Start tracking</button></div>
-        <p class="muted small" style="margin-top:12px">Past period dates (from Lively or a diary) go in Settings. They sharpen predictions and, with 12 or more, allow the minus-20 rule.</p></section>`;
-      return h;
+      return `<section class="hero"><h2 style="margin-top:20px">Begin with your period</h2>
+        <p class="muted">Log the first day of your current or most recent period. Each cycle runs from one first day to the next.</p></section>
+        <section class="glass"><label class="lab" for="firstStart">First day of period</label>
+        <div class="row"><input type="date" id="firstStart" max="${t}" value="${t}"><button type="button" class="btn" data-act="first-start">Start tracking</button></div>
+        <p class="muted small" style="margin-top:12px">Past period dates from Lively or a diary go in Settings. They sharpen predictions and, with 12 or more, allow the minus-20 rule.</p></section>`;
     }
     const v = verdict(A, t);
-    const cd = c.cd(t);
-    h += `<section class="hero"><p class="cd num" aria-label="Cycle day ${cd}">${cd}<small>cycle day${s.name ? `, ${esc(s.name)}` : ''}</small></p>`;
-    if (v) h += `<div class="verdict" data-s="${v.s}"><strong>${esc(v.head)}</strong><span>${esc(v.sub)}</span></div>`;
-    h += `<div class="strip">${chartSVG(A, c, { mini: true })}</div>`;
-    h += `<div class="legend"><span style="--c:var(--fertile)">Fertile</span><span style="--c:var(--infertile)">Infertile</span><span style="--c:var(--pending)">Infertile from evening</span></div>`;
-    const tl = tempLine(c), ml = mucusLine(c);
-    h += `<ul class="evidence"><li><b>Temperature</b><span class="${tl.done ? 'done' : ''}">${esc(tl.text)}</span></li>
-      <li><b>Mucus</b><span class="${ml.done ? 'done' : ''}">${esc(ml.text)}</span></li>
-      <li><b>Early days</b><span>${c.pre.last ? esc(`${c.pre.note} Days 1 to ${c.pre.last}${c.preStop ? `, cut short on day ${c.cd(c.preStop.date)} (${c.preStop.reason === 'mucus' ? 'mucus' : 'no mucus entry'})` : ''}.`) : esc(c.pre.note)}</span></li>`;
+    const intro = !introPlayed; introPlayed = true;
+    let h = `<section class="hero">${s.name ? `<p class="muted small" style="margin:0 0 4px">${esc(s.name)}'s cycle</p>` : ''}${orbitSVG(A, c, intro)}`;
+    if (v) h += `<div class="state" data-s="${v.s}"><strong>${esc(v.head)}</strong><span>${esc(v.sub)}</span></div>`;
     const np = A.predictions.nextPeriod;
-    if (np) h += `<li><b>Next period</b><span>Around ${esc(fmt(np.date))} (${esc(daysWord(np.daysAway))}), range ${esc(fmtShort(np.earliest))} to ${esc(fmtShort(np.latest))}. Based on ${esc(np.basis)}. An estimate, never a reason for unprotected sex.</span></li>`;
-    h += `</ul>`;
+    if (np) h += `<div class="next"><i aria-hidden="true"></i>Period around ${esc(fmtShort(np.date))}, ${esc(daysWord(np.daysAway))}</div>`;
+    h += `</section>`;
+    const tl = tempLine(c), ml = mucusLine(c);
+    const dot = l => (l.done ? 'done' : l.wait ? 'wait' : '');
+    h += `<section class="glass"><div class="strip">${chartSVG(A, c, { mini: true })}</div><ul class="signs">
+      <li><i class="${dot(tl)}" aria-hidden="true"></i><span><b>Temperature</b>${esc(tl.text)}</span></li>
+      <li><i class="${dot(ml)}" aria-hidden="true"></i><span><b>Mucus</b>${esc(ml.text)}</span></li>
+      <li><i class="${c.pre.last ? 'done' : ''}" aria-hidden="true"></i><span><b>Early days</b>${c.pre.last ? esc(`${c.pre.note} Days 1 to ${c.pre.last}${c.preStop ? `, cut short on day ${c.cd(c.preStop.date)} (${c.preStop.reason === 'mucus' ? 'mucus' : 'no mucus entry'})` : ''}.`) : esc(c.pre.note)}</span></li>`;
+    if (np) h += `<li><i aria-hidden="true"></i><span><b>Next period</b>Range ${esc(fmtShort(np.earliest))} to ${esc(fmtShort(np.latest))}, based on ${esc(np.basis)}. An estimate, never a reason for unprotected sex.</span></li>`;
+    h += `</ul></section>`;
     for (const f of c.flags) if (f.kind !== 'mucus-missing') h += `<p class="flag">${esc(f.text)}</p>`;
-    h += `</section><section>${editor(t, { title: 'Today' })}</section>`;
+    // Nourish teaser
+    const ph = nutriPhase(A, t);
+    if (ph) {
+      const f0 = N.focus(ph, prof())[0];
+      const list = supps(), took = (dayRec(t) || {}).supps || [];
+      h += `<section class="glass"><ul class="focus"><li><h3><i style="--c:var(${GLOW[f0.glow] || '--violet'})"></i>${esc(f0.title)}</h3><p class="muted">${esc(PHASE_NAME[ph])}. ${esc(f0.text)}</p>`;
+      if (list.length) h += `<p class="small" style="margin:8px 0 0">Supplements today: ${took.filter(id => list.some(x => x.id === id)).length} of ${list.length} taken.</p>`;
+      h += `<div class="btns"><button type="button" class="btn ghost sm" data-act="tab" data-tab="nourish">Open Nourish</button></div></li></ul></section>`;
+    }
+    h += `<section>${editor(t, { title: 'Log today' })}</section>`;
     return h;
   }
 
@@ -483,7 +578,7 @@
     const sel = ui.calSel || t;
     const [Y, Mo] = ui.calMonth.split('-').map(Number);
     const first = new Date(Y, Mo - 1, 1);
-    const lead = (first.getDay() + 6) % 7;     // Monday first
+    const lead = (first.getDay() + 6) % 7;
     const nDays = new Date(Y, Mo, 0).getDate();
     const days = daysMap();
     const np = A.predictions.nextPeriod;
@@ -498,7 +593,6 @@
       const c = cycleOf(A, k);
       const future = E.dayNum(k) > E.dayNum(t);
       let st = c ? c.statusOf(k) : null;
-      // Future days show only the post-ovulatory infertile time; early days depend on mucus not yet seen.
       if (future && st !== 'infertile-post') st = null;
       if (future && c && c !== A.current) st = null;
       const cls = [];
@@ -511,42 +605,96 @@
       const label = `${fmtLong(k)}${st ? `, ${st.replace(/-/g, ' ')}` : ''}${r.flow && r.flow !== 'none' ? `, bleeding ${r.flow}` : ''}${typeof r.temp === 'number' ? `, ${c2(r.temp)} degrees` : ''}${m ? `, mucus ${m}` : ''}`;
       h += `<button type="button" data-act="cal-day" data-k="${k}" class="${cls.join(' ')}" ${st ? `data-s="${st}"` : ''} aria-label="${esc(label)}"><span class="d">${d}</span><span class="m">${esc(m)}</span>${typeof r.temp === 'number' ? '<span class="t"></span>' : ''}</button>`;
     }
-    h += `</div><div class="legend"><span style="--c:var(--fertile-soft)">Fertile</span><span style="--c:var(--infertile-soft)">Infertile</span><span style="--c:var(--blood)">Bleeding or predicted period</span></div></section>`;
+    h += `</div><div class="legend"><span style="--c:var(--fertile)">Fertile</span><span style="--c:var(--infertile)">Infertile</span><span style="--c:var(--pending)">From evening</span><span style="--c:var(--blood)">Bleeding or predicted period</span></div></section>`;
     if (E.dayNum(sel) <= E.dayNum(t)) {
       const c = cycleOf(A, sel);
-      if (c) { const v = verdict(A, sel); if (v) h += `<section><div class="verdict" data-s="${v.s}"><strong>Day ${c.cd(sel)}: ${esc(v.head)}</strong></div></section>`; }
+      if (c) { const v = verdict(A, sel); if (v) h += `<section class="state" data-s="${v.s}" style="text-align:center"><strong>Day ${c.cd(sel)}: ${esc(v.head)}</strong></section>`; }
       h += `<section>${editor(sel)}</section>`;
-    } else h += `<section><p class="muted">${esc(fmtLong(sel))} is in the future. Pick today or an earlier day to log.</p></section>`;
+    } else h += `<section class="glass"><p class="muted" style="margin:0">${esc(fmtLong(sel))} is still ahead. Pick today or an earlier day to log.</p></section>`;
     return h;
   }
 
   function viewChart(A) {
-    if (!A.cycles.length) return `<section><h2>Chart</h2><p>Log the first day of a period on Today to start a chart.</p></section>`;
+    if (!A.cycles.length) return `<section class="glass"><h2>Chart</h2><p>Log the first day of a period on Today to start a chart.</p></section>`;
     const n = A.cycles.length;
-    let i = ui.chartIdx == null || ui.chartIdx >= n ? n - 1 : ui.chartIdx;
+    const i = ui.chartIdx == null || ui.chartIdx >= n ? n - 1 : ui.chartIdx;
     const c = A.cycles[i];
     let h = `<section><div class="month-nav"><button type="button" class="icon-btn" data-act="chart-prev" aria-label="Earlier cycle" ${i === 0 ? 'disabled' : ''}>‹</button>
-      <h2 style="text-align:center">Cycle ${i + 1}<br><span class="muted small">${esc(fmtShort(c.start))} to ${c.next ? esc(fmtShort(E.addDays(c.next, -1))) : 'today'}${c.length ? `, ${c.length} days` : ''}</span></h2>
+      <h2>Cycle ${i + 1}<br><span class="muted small">${esc(fmtShort(c.start))} to ${c.next ? esc(fmtShort(E.addDays(c.next, -1))) : 'today'}${c.length ? `, ${c.length} days` : ''}</span></h2>
       <button type="button" class="icon-btn" data-act="chart-next" aria-label="Later cycle" ${i === n - 1 ? 'disabled' : ''}>›</button></div>
-      <div class="chart-wrap" data-focus="${c.next ? c.length : c.cd(todayKey())}">${chartSVG(A, c)}</div>
-      <div class="legend"><span style="--c:var(--ink)">Counted reading</span><span style="--c:var(--muted)">(Bracketed)</span><span style="--c:var(--infertile)">Six low readings</span><span style="--c:var(--fertile)">Fertile</span><span style="--c:var(--pending)">Infertile from evening</span></div></section>`;
+      <div class="glass"><div class="chart-wrap" data-focus="${c.next ? c.length : c.cd(todayKey())}">${chartSVG(A, c)}</div>
+      <div class="legend"><span style="--c:var(--dot)">Counted reading</span><span style="--c:var(--muted)">(Bracketed)</span><span style="--c:var(--infertile)">Six low readings</span><span style="--c:var(--fertile)">Fertile</span><span style="--c:var(--pending)">From evening</span></div></div></section>`;
     const tl = tempLine(c), ml = mucusLine(c);
-    h += `<section><ul class="evidence"><li><b>Temperature</b><span class="${tl.done ? 'done' : ''}">${esc(tl.text)}</span></li><li><b>Mucus</b><span class="${ml.done ? 'done' : ''}">${esc(ml.text)}</span></li>
-      <li><b>Infertile after</b><span>${c.post ? `Evening of day ${c.postCd} (${esc(fmt(c.post))}).` : 'Not confirmed.'}</span></li>
-      <li><b>Early days</b><span>${esc(c.pre.note)}</span></li>
-      ${c.highPhase != null ? `<li><b>High phase</b><span>${plural(c.highPhase, 'day')} from the first higher reading to the next period.</span></li>` : ''}</ul>`;
+    const dot = l => (l.done ? 'done' : l.wait ? 'wait' : '');
+    h += `<section class="glass"><ul class="signs"><li><i class="${dot(tl)}"></i><span><b>Temperature</b>${esc(tl.text)}</span></li><li><i class="${dot(ml)}"></i><span><b>Mucus</b>${esc(ml.text)}</span></li>
+      <li><i class="${c.post ? 'done' : ''}"></i><span><b>Infertile after</b>${c.post ? `Evening of day ${c.postCd} (${esc(fmt(c.post))}).` : 'Not confirmed.'}</span></li>
+      <li><i></i><span><b>Early days</b>${esc(c.pre.note)}</span></li>
+      ${c.highPhase != null ? `<li><i></i><span><b>High phase</b>${plural(c.highPhase, 'day')} from the first higher reading to the next period.</span></li>` : ''}</ul>`;
     for (const f of c.flags) if (f.kind !== 'mucus-missing') h += `<p class="flag">${esc(f.text)}</p>`;
-    h += `<p class="muted small" style="margin-top:12px">Numbers above the dots count the higher readings. P marks the mucus peak, then the days after it. Bracketed readings sit outside the evaluation.</p></section>`;
+    h += `<p class="muted small" style="margin:12px 0 0">Numbers above the dots count the higher readings. P marks the mucus peak, then the days after it. Bracketed readings sit outside the evaluation.</p></section>`;
+    return h;
+  }
+
+  function viewNourish(A) {
+    const t = todayKey();
+    const p = prof();
+    const c = cycleOf(A, t);
+    const ph = nutriPhase(A, t) || 'follicular';
+    let h = `<section class="phase-h"><small>${c ? `Day ${c.cd(t)}` : 'No cycle logged yet'}</small><strong>${esc(PHASE_NAME[ph])}</strong></section>`;
+    if (!p.set) h += `<section class="glass"><p class="lab">Choose a diet to tailor food lists and targets</p><div class="seg">${N.DIETS.map(([id, l]) => `<button type="button" data-act="diet" data-v="${id}" aria-pressed="false">${l}</button>`).join('')}</div></section>`;
+    h += `<section class="glass"><ul class="focus">`;
+    for (const f of N.focus(ph, p)) {
+      h += `<li><h3><i style="--c:var(${GLOW[f.glow] || '--violet'})"></i>${esc(f.title)}</h3><p>${esc(f.text)}</p>`;
+      if (f.foods.length) h += `<div class="foods">${f.foods.map(x => `<span>${esc(x)}</span>`).join('')}</div>`;
+      h += `<p class="cite">${srcLinks(f.src)}</p></li>`;
+    }
+    h += `</ul></section>`;
+    h += `<section class="glass" data-date="${t}"><h2>Today's plate</h2>${plateHTML(t)}</section>`;
+    // Last 7 days
+    const days = daysMap();
+    const groups = N.groups(p);
+    const sum = {}; let logged = 0;
+    for (let i = 0; i < 7; i++) {
+      const r = days[E.addDays(t, -i)];
+      if (r && r.food && Object.keys(r.food).length) { logged++; for (const g of groups) sum[g.id] = (sum[g.id] || 0) + Number(r.food[g.id] || 0); }
+    }
+    h += `<section class="glass"><h2>Last 7 days</h2>`;
+    if (!logged) h += `<p class="muted" style="margin:0">Log serves for a few days and the averages show here.</p>`;
+    else {
+      h += `<p class="muted small">Average serves on the ${plural(logged, 'day')} with food logged, against the daily target.</p><div class="bars">`;
+      for (const g of groups) {
+        const avg = (sum[g.id] || 0) / logged;
+        h += `<div class="bar"><span>${esc(g.short)}</span><span class="track"><i style="width:${Math.min(100, avg / g.target * 100).toFixed(0)}%"></i></span><span class="num">${avg.toFixed(1)}</span></div>`;
+      }
+      h += `</div>`;
+    }
+    h += `</section>`;
+    // Daily targets
+    h += `<section class="glass"><h2>Daily targets${p.set ? `, ${esc(p.label.toLowerCase())}` : ''}</h2><p class="muted small">NHMRC Nutrient Reference Values for women 19 to 50.</p><table class="nutr"><tbody>`;
+    for (const x of N.targets(p)) h += `<tr><td><b>${esc(x.label)}</b><span class="muted">${esc(x.amount)}</span></td><td>${x.note ? `${esc(x.note)} ` : ''}<span class="muted">${esc(x.foods.map((f, i) => (i ? f.charAt(0).toLowerCase() + f.slice(1) : f)).join(', '))}.</span><br><span class="cite">${srcLinks(x.src)}</span></td></tr>`;
+    h += `</tbody></table></section>`;
+    // Supplement evidence
+    const mine = supps();
+    const gradeKey = g => (/^Some/.test(g) ? 'some' : /^Recommended/.test(g) ? 'rec' : /^Weak|^Test/.test(g) ? 'weak' : 'none');
+    h += `<section class="glass"><h2>Supplements and the evidence</h2><p class="muted small">Grades are my reading of the trials. Check with a GP or pharmacist before starting anything, above all alongside other medicines.</p>`;
+    for (const x of N.SUPPS) {
+      const have = mine.some(m => m.id === `ev-${x.id}`);
+      const dn = x.dietNote ? x.dietNote(p) : '';
+      h += `<details class="ev"><summary><b>${esc(x.name)}</b><span class="grade" data-g="${gradeKey(x.grade)}">${esc(x.grade)}</span><small>${esc(x.forWhat)}</small></summary><div class="body">
+        <p><b>Dose studied:</b> ${esc(x.dose)}</p><p>${esc(x.text)}</p>${x.caution ? `<p><b>Caution:</b> ${esc(x.caution)}</p>` : ''}${dn ? `<p>${esc(dn)}</p>` : ''}
+        <p class="cite">${srcLinks(x.src)}</p>
+        ${x.id === 'seeds' ? '' : `<button type="button" class="btn ghost sm" data-act="add-ev" data-v="${x.id}" ${have ? 'disabled' : ''}>${have ? 'In her list' : 'Add to her list'}</button>`}</div></details>`;
+    }
+    h += `</section>`;
     return h;
   }
 
   function viewPatterns(A) {
     const st = A.stats;
-    const done = A.cycles.filter(c => c.complete);
     let h = `<section><h2>Patterns</h2>`;
-    if (!st.lengths.length) h += `<p>Patterns appear once a cycle finishes. Add past period dates in Settings to start sooner.</p>`;
+    if (!st.lengths.length) h += `<p class="muted">Patterns appear once a cycle finishes. Add past period dates in Settings to start sooner.</p>`;
     const f1 = v => (v == null ? '–' : (Math.round(v * 10) / 10).toString());
-    h += `<div class="facts">
+    h += `<div class="glass"><div class="facts">
       <div><b>${f1(st.mean)}</b><span>Average cycle, days${st.last12.length ? ` (last ${st.last12.length})` : ''}</span></div>
       <div><b>${st.min == null ? '–' : `${st.min}–${st.max}`}</b><span>Shortest to longest</span></div>
       <div><b>${f1(st.periodMean)}</b><span>Average period, days</span></div>
@@ -559,15 +707,12 @@
     if (fg.variationOk != null) checks.push(fg.variationOk ? `Shortest-to-longest spread of ${plural(st.variation, 'day')} sits within FIGO's 7 to 9 day limit.` : `Shortest-to-longest spread of ${plural(st.variation, 'day')} exceeds FIGO's 7 to 9 day limit for regular cycles.`);
     if (fg.periodOk != null) checks.push(fg.periodOk ? 'Periods last 8 days or fewer, inside the FIGO normal limit.' : 'A period ran longer than FIGO\'s 8-day limit.');
     if (checks.length) h += `<ul class="note-list">${checks.map(x => `<li>${esc(x)}</li>`).join('')}</ul><p class="cite">FIGO System 1, Munro et al. 2018, Int J Gynaecol Obstet 143:393.</p>`;
-    h += `</section>`;
-
+    h += `</div></section>`;
     if (A.cycles.length) {
-      h += `<section><h3>Cycle by cycle</h3><div class="table-wrap"><table><thead><tr><th>Start</th><th>Length</th><th>Period</th><th>Rise day</th><th>Infertile after</th><th>High phase</th></tr></thead><tbody>`;
+      h += `<section class="glass"><h3 style="margin-top:0">Cycle by cycle</h3><div class="table-wrap"><table class="data"><thead><tr><th>Start</th><th>Length</th><th>Period</th><th>Rise day</th><th>Infertile after</th><th>High phase</th></tr></thead><tbody>`;
       for (const c of A.cycles.slice().reverse()) h += `<tr><td>${esc(fmtShort(c.start))}</td><td>${c.length ?? 'now'}</td><td>${c.periodLen || '–'}</td><td>${c.fhrCd ?? '–'}</td><td>${c.postCd ? `day ${c.postCd}` : '–'}</td><td>${c.highPhase ?? '–'}</td></tr>`;
       h += `</tbody></table></div></section>`;
     }
-
-    // Mood, energy, libido and symptoms by phase
     const days = daysMap();
     const t = todayKey();
     const agg = {};
@@ -586,7 +731,7 @@
       }
     }
     const anyScale = PHASES.some(([p]) => SCALES.some(([s]) => agg[p].sc[s].length));
-    h += `<section><h3>How you feel by phase</h3>`;
+    h += `<section class="glass"><h3 style="margin-top:0">How you feel by phase</h3>`;
     if (!anyScale) h += `<p class="muted">Rate mood, energy and libido on a few days each cycle and the averages show here. Phases come from your mucus peak (or temperature rise) once a cycle has one.</p>`;
     else for (const [s, label] of SCALES) {
       h += `<p style="margin:14px 0 6px;font-weight:700">${label}</p><div class="bars">`;
@@ -599,13 +744,12 @@
     }
     const symRows = SYMPTOMS.filter(([id]) => PHASES.some(([p]) => agg[p].sym[id]));
     if (symRows.length) {
-      h += `<h3>Symptoms by phase</h3><p class="muted small">Share of logged days in each phase.</p><div class="table-wrap"><table><thead><tr><th>Symptom</th>${PHASES.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>`;
+      h += `<h3>Symptoms by phase</h3><p class="muted small">Share of logged days in each phase.</p><div class="table-wrap"><table class="data"><thead><tr><th>Symptom</th>${PHASES.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>`;
       for (const [id, label] of symRows) h += `<tr><td>${label}</td>${PHASES.map(([p]) => `<td>${agg[p].n ? Math.round(100 * (agg[p].sym[id] || 0) / agg[p].n) + '%' : '–'}</td>`).join('')}</tr>`;
       h += `</tbody></table></div>`;
     }
     h += `<p class="cite" style="margin-top:10px">Fertile window: the estimated ovulation day and the five days before it (Wilcox, Weinberg and Baird 1995, NEJM 333:1517). Estimated ovulation: the mucus peak day, otherwise the day before the first higher reading.</p></section>`;
-
-    h += `<section><h3>What the research says</h3><ul class="note-list">
+    h += `<section class="glass"><h3 style="margin-top:0">What the research says</h3><ul class="note-list">
       <li>Only 13% of women in a 612,613-cycle dataset had 28-day cycles. Mean cycle 29.3 days, follicular phase 16.9 days, luteal phase 12.4 days (95% range 7 to 17). <span class="cite">Bull et al. 2019, npj Digital Medicine 2:83.</span></li>
       <li>Conception followed intercourse only in the six days ending on ovulation day; the chance per act ran from about 10% five days before to 33% on the day. <span class="cite">Wilcox et al. 1995, NEJM 333:1517.</span></li>
       <li>The fertile window can fall anywhere from day 6 to day 21, even in regular cycles. <span class="cite">Wilcox et al. 2000, BMJ 321:1259.</span></li>
@@ -617,32 +761,46 @@
 
   function viewSettings(A) {
     const s = S();
+    const p = prof();
     const known = A.stats.lengths.length;
-    let h = `<section class="set"><h2>About this chart</h2>
+    let h = `<section class="glass set"><h2>About this chart</h2>
       <label class="f" for="setName">Name shown on Today</label><input class="txt" id="setName" data-f="name" value="${esc(s.name)}" autocomplete="off">
       <label class="f">Mode</label><div class="seg" role="group" aria-label="Mode">
         <button type="button" data-act="mode" data-v="avoid" aria-pressed="${s.mode === 'avoid'}">Avoid pregnancy</button>
         <button type="button" data-act="mode" data-v="aware" aria-pressed="${s.mode === 'aware'}">Awareness only</button></div>
       <p class="muted small" style="margin-top:8px">Both modes run the same rules. Avoid pregnancy labels each day fertile or infertile; awareness only names the phase.</p></section>`;
 
-    h += `<section class="set"><h2>Past periods</h2><p class="muted">First days of periods before you started here. ${plural(known, 'cycle length')} known so far.</p>`;
+    h += `<section class="glass set"><h2>Diet</h2><div class="seg" role="group" aria-label="Diet">${N.DIETS.map(([id, l]) => `<button type="button" data-act="diet" data-v="${id}" aria-pressed="${s.diet === id}">${l}</button>`).join('')}</div>`;
+    if (s.diet === 'vegetarian') h += `<label class="check"><input type="checkbox" data-f="eggs" ${p.eggs ? 'checked' : ''}><span>Eats eggs</span></label><label class="check"><input type="checkbox" data-f="dairy" ${p.dairy ? 'checked' : ''}><span>Eats dairy</span></label>`;
+    h += `<p class="muted small" style="margin-top:8px">Sets the food lists, daily targets and food-group labels in Nourish.</p></section>`;
+
+    const list = supps();
+    h += `<section class="glass set"><h2>Her supplements</h2>`;
+    if (list.length) h += list.map(x => `<div class="supp-row"><span>${esc(x.name)}${x.dose ? ` <span class="muted small">${esc(x.dose)}</span>` : ''}</span><button type="button" class="btn ghost sm" data-act="del-supp" data-v="${esc(x.id)}">Remove</button></div>`).join('');
+    else h += `<p class="muted">None yet. Each one added here shows as a tick on Today and in Nourish.</p>`;
+    h += `<label class="f" for="suppName">Name</label><input class="txt" id="suppName" autocomplete="off" placeholder="Magnesium">
+      <label class="f" for="suppDose">Dose (optional)</label><input class="txt" id="suppDose" autocomplete="off" placeholder="300 mg">
+      <div class="btns"><button type="button" class="btn" data-act="add-supp">Add supplement</button></div>
+      <p class="muted small" style="margin-top:10px">A page on GitHub cannot send phone notifications without a push server, so Today shows how many she has ticked instead.</p></section>`;
+
+    h += `<section class="glass set"><h2>Past periods</h2><p class="muted">First days of periods before you started here. ${plural(known, 'cycle length')} known so far.</p>`;
     const hist = (s.history || []).slice().sort().reverse();
-    if (hist.length) h += `<ul class="note-list">${hist.map(k => `<li>${esc(fmt(k, { day: 'numeric', month: 'short', year: 'numeric' }))} <button type="button" class="btn ghost" style="min-height:34px;padding:4px 12px;margin-left:8px" data-act="del-hist" data-k="${k}" aria-label="Remove ${esc(fmtLong(k))}">Remove</button></li>`).join('')}</ul>`;
-    h += `<div class="row" style="margin-top:8px"><label class="sr" for="histDate">Past period start</label><input type="date" id="histDate" class="time-in" max="${todayKey()}"><button type="button" class="btn" data-act="add-hist">Add date</button></div>
+    if (hist.length) h += hist.map(k => `<div class="supp-row"><span>${esc(fmt(k, { day: 'numeric', month: 'short', year: 'numeric' }))}</span><button type="button" class="btn ghost sm" data-act="del-hist" data-k="${k}" aria-label="Remove ${esc(fmtLong(k))}">Remove</button></div>`).join('');
+    h += `<div class="row" style="margin-top:10px"><label class="sr" for="histDate">Past period start</label><input type="date" id="histDate" max="${todayKey()}"><button type="button" class="btn" data-act="add-hist">Add date</button></div>
       <label class="check" style="margin-top:10px"><input type="checkbox" data-f="minus20" ${s.minus20 ? 'checked' : ''} ${known >= 12 ? '' : 'disabled'}><span>Use the minus-20 rule<br><span class="muted small">Shortest of the last 12 cycles minus 20 marks the last early infertile day, in place of the 5-day rule, until 12 charted cycles allow minus-8. Needs 12 cycle lengths${known >= 12 ? '' : `; ${12 - known} more to go`}.</span></span></label></section>`;
 
-    h += `<section class="set"><h2>Hormonal contraception</h2>
+    h += `<section class="glass set"><h2>Hormonal contraception</h2>
       <label class="check"><input type="checkbox" data-f="postPill" ${s.postPill ? 'checked' : ''}><span>Stopped the pill, implant, injection or hormonal IUD recently<br><span class="muted small">Adds the NFPTA post-pill cautions: no early infertile days for three cycles, and in the first cycle one extra higher reading and peak plus 4.</span></span></label>
-      ${s.postPill ? `<label class="f" for="ppFrom">First period after stopping</label><input type="date" class="time-in" id="ppFrom" data-f="postPillFrom" value="${esc(s.postPillFrom || '')}">` : ''}</section>`;
+      ${s.postPill ? `<label class="f" for="ppFrom">First period after stopping</label><input type="date" id="ppFrom" data-f="postPillFrom" value="${esc(s.postPillFrom || '')}">` : ''}</section>`;
 
-    h += `<section class="set"><h2>Measuring well</h2><ul class="note-list">
+    h += `<section class="glass set"><h2>Measuring well</h2><ul class="note-list">
       <li>Use a basal thermometer that reads to two decimals. The Welcare Digital Ovulation Thermometer (WDT-OV100) sells at Chemist Warehouse, Woolworths and Amcal; online chemists list it from about $6 to $11.</li>
       <li>Take it on waking, before getting up, talking or drinking. Mayo Clinic advises at least three hours of unbroken sleep; Sensiplan asks for at least an hour of rest after a broken night.</li>
       <li>Keep to one site all cycle: mouth, vagina or rectum. Sensiplan measures for three minutes.</li>
       <li>After a night shift, take it after the main sleep and tick "Night shift or day sleep". On a roster with a few nights a week, Natural Cycles advises leaving those readings out.</li>
       <li>Check mucus through the day, by sensation and by sight, and log the most fertile sign.</li></ul></section>`;
 
-    h += `<section class="set"><h2>GitHub sync</h2><p class="muted">Data saves to one JSON file in your private repo. Each phone needs these details once.</p>
+    h += `<section class="glass set"><h2>GitHub sync</h2><p class="muted">Data saves to one JSON file in your private repo. Each phone needs these details once.</p>
       <label class="f" for="ghOwner">GitHub username</label><input class="txt" id="ghOwner" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(cfg.owner)}">
       <label class="f" for="ghRepo">Private data repo</label><input class="txt" id="ghRepo" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(cfg.repo)}">
       <label class="f" for="ghPath">File path</label><input class="txt" id="ghPath" autocapitalize="off" autocomplete="off" spellcheck="false" value="${esc(cfg.path)}">
@@ -653,38 +811,40 @@
     if (connected()) h += `<p>Copy a setup code here and paste it on the other phone. It holds the token, so delete the message once it's used.</p><div class="btns"><button type="button" class="btn ghost" data-act="copy-code">Copy setup code</button></div>`;
     h += `<label class="f" for="pasteCode">Paste a setup code</label><input class="txt" id="pasteCode" autocapitalize="off" autocomplete="off" spellcheck="false"><div class="btns"><button type="button" class="btn ghost" data-act="paste-code">Use code</button></div></section>`;
 
-    h += `<section class="set"><h2>Backup</h2><p class="muted">GitHub keeps every saved version. You can also keep a file yourself.</p>
+    h += `<section class="glass set"><h2>Backup</h2><p class="muted">GitHub keeps every saved version. You can also keep a file yourself.</p>
       <div class="btns"><button type="button" class="btn ghost" data-act="export">Download backup</button><button type="button" class="btn ghost" data-act="import">Restore from file</button></div>
       <input type="file" id="importFile" accept="application/json,.json" hidden></section>`;
 
-    h += `<section class="set"><h2>Display</h2><div class="seg" role="group" aria-label="Theme">${[['auto', 'Match phone'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<button type="button" data-act="theme" data-v="${v}" aria-pressed="${ui.theme === v}">${l}</button>`).join('')}</div></section>`;
+    h += `<section class="glass set"><h2>Display</h2><div class="seg" role="group" aria-label="Theme">${[['auto', 'Match phone'], ['dark', 'Twilight'], ['light', 'Dawn']].map(([v, l]) => `<button type="button" data-act="theme" data-v="${v}" aria-pressed="${ui.theme === v}">${l}</button>`).join('')}</div></section>`;
 
-    h += `<section class="set"><h2>How the rules work</h2>
+    h += `<section class="glass set"><h2>How the rules work</h2>
       <details><summary>Temperature rise</summary><p>The coverline sits at the highest of the six readings before the first higher reading. Three readings in a row must sit above it, the third at least 0.20 °C above. If the third falls short, a fourth reading above the line closes it (exception 1). If the second or third drops to the line or below, it is not counted and the fourth must reach 0.20 °C above (exception 2). The two exceptions never combine. Readings round to the nearest 0.05 °C.</p></details>
       <details><summary>Mucus peak</summary><p>The peak is the last day of the best quality seen this cycle (S+, or S or f if nothing better appears). Three following days of lower quality confirm it on the evening of the third. A return to peak quality restarts the count.</p></details>
       <details><summary>Infertile after ovulation</summary><p>From the evening of whichever confirmation comes later, temperature or mucus, until the next period.</p></details>
       <details><summary>Infertile early in the cycle</summary><p>Only when the previous cycle showed a temperature rise. Days 1 to 5 (5-day rule), or the earliest first higher reading minus 8 once 12 cycles exist, applied sooner if it gives fewer days. The early infertile time ends the first day you feel moist or see mucus. The first cycle here counts as fertile from day 1.</p></details>
       <details><summary>Extra safeguards in this app</summary><ul><li>A rise that falls back to the coverline before the mucus confirms is discarded, and the search starts again.</li><li>A bracketed reading on or below the coverline still counts as a fall.</li><li>A past day with no bleeding and no mucus entry ends the early infertile time.</li><li>A missing mucus entry in the three days after the peak stops the count until you add it.</li></ul></details>
       <details><summary>Effectiveness</summary><p>In a German cohort of 900 women and 17,638 cycles taught the method in small groups, 0.43 per 100 women became pregnant over 13 cycles when couples abstained in the fertile time, 1.8 overall, and 7.5 when they had unprotected sex in the fertile time. <span class="cite">Frank-Herrmann et al. 2007, Human Reproduction 22:1310.</span></p></details>
-      <details><summary>Sources</summary><ul class="small"><li>Sensiplan rule summaries: trackle.info, ovyapp.com, ovolution.rocks, German Wikipedia "Symptothermale Methode".</li><li>Post-pill cautions: NFPTA (UK) Rules Book for Natural Family Planning Teachers.</li><li>Pregnancy sign after 18 high readings: Weschler, Taking Charge of Your Fertility (tcoyf.com).</li><li>Full method notes: METHOD.md in the app's GitHub repo.</li></ul></details></section>`;
+      <details><summary>Sources</summary><ul class="small"><li>Sensiplan rule summaries: trackle.info, ovyapp.com, ovolution.rocks, German Wikipedia "Symptothermale Methode".</li><li>Post-pill cautions: NFPTA (UK) Rules Book for Natural Family Planning Teachers.</li><li>Pregnancy sign after 18 high readings: Weschler, Taking Charge of Your Fertility (tcoyf.com).</li><li>Nutrition sources sit beside each item in Nourish.</li><li>Full method notes: METHOD.md and NUTRITION.md in the app's GitHub repo.</li></ul></details></section>`;
 
-    h += `<section class="set"><h2>This phone</h2><p class="muted">Removes the token and the local copy. Synced data stays on GitHub.</p><div class="btns"><button type="button" class="btn danger" data-act="reset">Remove from this phone</button></div></section>`;
+    h += `<section class="glass set"><h2>This phone</h2><p class="muted">Removes the token and the local copy. Synced data stays on GitHub.</p><div class="btns"><button type="button" class="btn danger" data-act="reset">Remove from this phone</button></div></section>`;
     return h;
   }
 
   // ---------------------------------------------------------------- render
   let pending = false;
   function renderSoon() { if (pending) return; pending = true; requestAnimationFrame(() => { pending = false; render(); }); }
-  function applyTheme() { if (ui.theme === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = ui.theme; }
+  function applyTheme() {
+    if (ui.theme === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = ui.theme;
+  }
   function render() {
     applyTheme();
     const A = analysis();
     const main = $('#main');
     const y = window.scrollY;
     const focusId = document.activeElement && document.activeElement.id;
-    const views = { today: viewToday, calendar: viewCalendar, chart: viewChart, patterns: viewPatterns, settings: viewSettings };
+    const views = { today: viewToday, calendar: viewCalendar, chart: viewChart, nourish: viewNourish, patterns: viewPatterns, settings: viewSettings };
     main.innerHTML = (views[ui.tab] || viewToday)(A);
-    for (const b of document.querySelectorAll('nav.tabs button')) b.setAttribute('aria-current', b.dataset.tab === ui.tab ? 'page' : 'false');
+    for (const b of document.querySelectorAll('nav.tabs button, .gear')) b.setAttribute('aria-current', b.dataset.tab === ui.tab ? 'page' : 'false');
     if (ui.tab === 'chart') { const w = $('.chart-wrap'); if (w) w.scrollLeft = Math.max(0, 44 + Number(w.dataset.focus || 0) * 26 - w.clientWidth * 0.75); }
     window.scrollTo(0, y);
     if (focusId) { const f = document.getElementById(focusId); if (f && f.tagName !== 'INPUT') f.focus({ preventScroll: true }); }
@@ -708,6 +868,12 @@
     if (after && E.between(k, after.start) < 15) return false;
     return true;
   }
+  const newId = () => 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+
+  document.addEventListener('toggle', e => {
+    const d = e.target;
+    if (d && d.dataset && d.dataset.sec) { ui.open[d.dataset.sec] = d.open; store(LS.ui, ui); }
+  }, true);
 
   document.addEventListener('click', async e => {
     const b = e.target.closest('[data-act]');
@@ -750,6 +916,38 @@
         break;
       }
       case 'scale': { const r = dayRec(k) || {}; const n = Number(v); setDay(k, { [b.dataset.s]: r[b.dataset.s] === n ? null : n }); break; }
+      case 'serve': {
+        const r = dayRec(k) || {};
+        const food = Object.assign({}, r.food || {});
+        const nv = Math.max(0, Math.min(20, Number(food[b.dataset.g] || 0) + Number(v)));
+        if (nv) food[b.dataset.g] = nv; else delete food[b.dataset.g];
+        setDay(k, { food: Object.keys(food).length ? food : null });
+        break;
+      }
+      case 'tick': case 'took': {
+        const f = act === 'tick' ? 'ticks' : 'supps';
+        const r = dayRec(k) || {};
+        const set = new Set(r[f] || []);
+        if (set.has(v)) set.delete(v); else set.add(v);
+        setDay(k, { [f]: [...set] });
+        break;
+      }
+      case 'diet': setSettings({ diet: v }); break;
+      case 'add-supp': {
+        const name = $('#suppName').value.trim();
+        if (!name) { toast('Give the supplement a name.'); break; }
+        setSettings({ supplements: supps().concat({ id: newId(), name, dose: $('#suppDose').value.trim() }) });
+        toast(`Added ${name}.`);
+        break;
+      }
+      case 'add-ev': {
+        const x = N.SUPPS.find(s => s.id === v);
+        if (!x || supps().some(m => m.id === `ev-${x.id}`)) break;
+        setSettings({ supplements: supps().concat({ id: `ev-${x.id}`, name: x.name, dose: '' }) });
+        toast(`Added ${x.name}. Set her dose in Settings if you like.`);
+        break;
+      }
+      case 'del-supp': setSettings({ supplements: supps().filter(x => x.id !== v) }); break;
       case 'clear-day': if (confirm(`Clear everything logged on ${fmtLong(k)}?`)) put({ id: `day:${k}`, t: 'day', date: k, del: true }); break;
       case 'cal-prev': case 'cal-next': {
         const [Y, M] = ui.calMonth.split('-').map(Number);
@@ -757,7 +955,7 @@
         ui.calMonth = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
         render(); break;
       }
-      case 'cal-day': ui.calSel = b.dataset.k; render(); { const ed = $('.editor'); if (ed) ed.scrollIntoView({ behavior: 'smooth', block: 'start' }); } break;
+      case 'cal-day': ui.calSel = b.dataset.k; render(); { const ed = $('.sheet'); if (ed) ed.scrollIntoView({ behavior: 'smooth', block: 'start' }); } break;
       case 'chart-prev': ui.chartIdx = Math.max(0, (ui.chartIdx ?? analysis().cycles.length - 1) - 1); render(); break;
       case 'chart-next': { const n = analysis().cycles.length; ui.chartIdx = Math.min(n - 1, (ui.chartIdx ?? n - 1) + 1); render(); break; }
       case 'mode': setSettings({ mode: v }); break;
@@ -856,14 +1054,15 @@
       case 'minus20': setSettings({ minus20: el.checked }); break;
       case 'postPill': setSettings({ postPill: el.checked }); break;
       case 'postPillFrom': setSettings({ postPillFrom: el.value || null }); break;
+      case 'eggs': setSettings({ eggs: el.checked }); break;
+      case 'dairy': setSettings({ dairy: el.checked }); break;
     }
   });
 
-  // Enter in the temperature box saves it.
   document.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset && e.target.dataset.f === 'temp') e.target.blur(); });
-
   window.addEventListener('online', () => sync());
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { render(); if (connected()) sync(); } });
+  if (window.matchMedia) window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (ui.theme === 'auto') render(); });
   setInterval(paintSync, 30000);
 
   render();

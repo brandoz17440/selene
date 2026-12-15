@@ -1,6 +1,6 @@
 # Selene
 
-Cycle, temperature and mucus charting with Sensiplan double-check evaluation. See [METHOD.md](METHOD.md) for every rule and its source.
+Cycle, temperature and mucus charting with Sensiplan double-check evaluation. See [METHOD.md](METHOD.md) for every charting rule and [NUTRITION.md](NUTRITION.md) for the nutrition content, each with sources.
 
 This repo holds the app code only. Data lives in one JSON file in a separate private repo, read and written through the GitHub API with a fine-grained token. Each phone keeps a copy, works offline and syncs when it can; when both phones edit, the newest edit to each day wins.
 
